@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 
 #include "ecml/ecml_frame.hpp"
 #include "ecml/ecml_rawsocket.hpp"
@@ -105,7 +106,7 @@ private:
   enum class State : uint8_t { Idle, PendingSend, PendingReceive };
   State state_{State::Idle};
   size_t active_tx_size_{};
-  size_t active_base_idx_{};
+  uint8_t active_base_idx_{};
   Deadline active_deadline_;
   Deadline active_start_time_;
   std::span<const DatagramRequest> requests_;
@@ -124,6 +125,13 @@ private:
                            uint8_t base_idx) const noexcept;
 };
 
+template <network::PacketTransport Transport>
+TransactionManager<Transport>::TransactionManager(
+    Transport transport, protocol::MacAddress source,
+    protocol::MacAddress destination) noexcept
+    : transport_{std::move(transport)}, source_{source},
+      destination_{destination} {}
+
 template <network::PacketTransport transport>
 SendResult
 TransactionManager<transport>::send(std::span<const DatagramRequest> requests,
@@ -133,7 +141,7 @@ TransactionManager<transport>::send(std::span<const DatagramRequest> requests,
   }
   const auto build_res = buildTxFrame(requests, next_idx_);
   if (build_res.status != SendResult::Status::Success) {
-    return build_res;
+    return {build_res.status, build_res.failed_index};
   }
   const auto send_res = transport_.send(build_res.buffer);
   if (send_res.status == network::SendResult::Status::SystemError ||
@@ -143,7 +151,7 @@ TransactionManager<transport>::send(std::span<const DatagramRequest> requests,
   active_tx_size_ = build_res.buffer.size();
   active_deadline_ = deadline;
   active_base_idx_ = next_idx_;
-  next_idx_ += requests.size();
+  next_idx_ = static_cast<uint8_t>(next_idx_ + requests.size());
   requests_ = requests;
   if (send_res.ok()) {
     active_start_time_ = Clock::now();
@@ -210,6 +218,7 @@ PollResult TransactionManager<transport>::poll() noexcept {
             Clock::now() - active_start_time_};
   }
   }
+  return {PollResult::Status::Idle};
 }
 
 template <network::PacketTransport transport>

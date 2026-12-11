@@ -1,217 +1,391 @@
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
-#include <cstring>
+#include <cstdint>
 #include <deque>
-#include <functional>
+#include <initializer_list>
 #include <span>
+#include <variant>
+#include <vector>
 
 #include <gtest/gtest.h>
 
-#include "ecml/ecml_rawsocket.hpp"
 #include "ecml/ecml_transaction.hpp"
 
-template <typename... Args>
-constexpr std::array<std::byte, sizeof...(Args)>
-makeArrayOfBytes(Args... args) {
-  return std::array<std::byte, sizeof...(Args)>{std::byte(args)...};
+namespace {
+
+using ecml::master::DatagramRequest;
+using ecml::protocol::CommandType;
+using ecml::protocol::MacAddress;
+using PollStatus = ecml::master::PollResult::Status;
+using SendStatus = ecml::master::SendResult::Status;
+using TransportReceiveResult = ecml::network::ReceiveResult;
+using TransportSendResult = ecml::network::SendResult;
+using WireFrame = std::array<std::byte, 60>;
+
+constexpr MacAddress source_mac{{std::byte{0x02}, std::byte{0x12},
+                                 std::byte{0x13}, std::byte{0x14},
+                                 std::byte{0x15}, std::byte{0x16}}};
+constexpr MacAddress destination_mac{{std::byte{0xFF}, std::byte{0xFF},
+                                      std::byte{0xFF}, std::byte{0xFF},
+                                      std::byte{0xFF}, std::byte{0xFF}}};
+
+constexpr WireFrame wireFrame(std::initializer_list<std::uint8_t> body) {
+  WireFrame frame{};
+  auto out = std::ranges::copy(destination_mac.bytes, frame.begin()).out;
+  out = std::ranges::copy(source_mac.bytes, out).out;
+  *out++ = std::byte{0x88};
+  *out++ = std::byte{0xA4};
+  for (const auto value : body) {
+    *out++ = std::byte{value};
+  }
+  return frame;
 }
 
-struct MockTransport {
-  std::array<std::byte, 1514> wire_buffer{};
-  size_t wire_size{};
-  std::deque<ecml::network::SendResult> send_queue;
-  std::deque<ecml::network::ReceiveResult> recv_queue;
-  std::function<bool(std::span<std::byte>)> handler;
+constexpr auto read_request = wireFrame({
+    0x0E, 0x10,
+    0x04, 0x00, 0x01, 0x10, 0x30, 0x01, 0x02, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+});
+constexpr auto read_reply = wireFrame({
+    0x0E, 0x10,
+    0x04, 0x00, 0x01, 0x10, 0x30, 0x01, 0x02, 0x00, 0x00, 0x00,
+    0x08, 0x00, 0x01, 0x00,
+});
+constexpr auto batch_request = wireFrame({
+    0x1C, 0x10,
+    0x0C, 0x00, 0x40, 0x30, 0x20, 0x10, 0x02, 0x80, 0x00, 0x00,
+    0xBA, 0xBE, 0x00, 0x00,
+    0x04, 0x01, 0x01, 0x10, 0x30, 0x01, 0x02, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+});
+constexpr auto batch_reply = wireFrame({
+    0x1C, 0x10,
+    0x0C, 0x00, 0x40, 0x30, 0x20, 0x10, 0x02, 0x80, 0x00, 0x00,
+    0x12, 0x34, 0x03, 0x00,
+    0x04, 0x01, 0x01, 0x10, 0x30, 0x01, 0x02, 0x00, 0x00, 0x00,
+    0x08, 0x00, 0x01, 0x00,
+});
 
-  ecml::network::SendResult send(std::span<const std::byte> tx_buffer) {
-    if (!send_queue.empty()) {
-      auto res = send_queue.front();
-      send_queue.pop_front();
-      if (res.ok()) {
-        const size_t n = std::min(tx_buffer.size(), wire_buffer.size());
-        std::memcpy(wire_buffer.data(), tx_buffer.data(), n);
-        wire_size = n;
-        if (res.bytes_sent == 0) {
-          res.bytes_sent = n;
-        }
-      }
-      return res;
+constexpr std::size_t ether_type_offset = 12;
+constexpr std::size_t ethercat_length_offset = 14;
+constexpr std::size_t first_datagram_index_offset = 17;
+constexpr std::size_t first_datagram_adp_offset = 18;
+constexpr std::size_t second_datagram_register_offset = 34;
+constexpr std::size_t second_datagram_wkc_offset = 42;
+constexpr std::array al_operational{std::byte{0x08}, std::byte{0x00}};
+
+struct ScriptedWire {
+  std::deque<TransportSendResult> send_results;
+  std::deque<std::variant<TransportReceiveResult, WireFrame>> incoming;
+  std::vector<std::vector<std::byte>> send_attempts;
+  std::size_t receive_calls{};
+};
+
+struct ScriptedTransport {
+  ScriptedWire &wire;
+
+  TransportSendResult send(std::span<const std::byte> bytes) {
+    wire.send_attempts.emplace_back(bytes.begin(), bytes.end());
+    if (wire.send_results.empty()) {
+      return {TransportSendResult::Status::Success, bytes.size()};
     }
 
-    const size_t n = std::min(tx_buffer.size(), wire_buffer.size());
-    std::memcpy(wire_buffer.data(), tx_buffer.data(), n);
-    wire_size = n;
-    return {ecml::network::SendResult::Status::Success, n};
+    const auto result = wire.send_results.front();
+    wire.send_results.pop_front();
+    return result;
   }
 
-  ecml::network::ReceiveResult receive(std::span<std::byte> rx_buffer) {
-    if (!recv_queue.empty()) {
-      auto res = recv_queue.front();
-      recv_queue.pop_front();
-      if (!res.ok()) {
-        return res;
-      }
+  TransportReceiveResult receive(std::span<std::byte> destination) {
+    ++wire.receive_calls;
+    if (wire.incoming.empty()) {
+      return {TransportReceiveResult::Status::WouldBlock};
     }
 
-    if (wire_size == 0) {
-      return {ecml::network::ReceiveResult::Status::WouldBlock};
+    const auto next = wire.incoming.front();
+    wire.incoming.pop_front();
+    if (const auto *result = std::get_if<TransportReceiveResult>(&next)) {
+      return *result;
     }
 
-    if (wire_size > rx_buffer.size()) {
-      return {ecml::network::ReceiveResult::Status::Truncated, 0, wire_size};
+    const auto &frame = std::get<WireFrame>(next);
+    if (frame.size() > destination.size()) {
+      return {TransportReceiveResult::Status::Truncated, 0, frame.size()};
     }
-
-    auto frame = std::span<std::byte>{wire_buffer.data(), wire_size};
-    if (handler && !handler(frame)) {
-      return {ecml::network::ReceiveResult::Status::WouldBlock};
-    }
-
-    std::memcpy(rx_buffer.data(), frame.data(), frame.size());
-    return {ecml::network::ReceiveResult::Status::Success, frame.size(),
-            frame.size()};
+    std::ranges::copy(frame, destination.begin());
+    return {TransportReceiveResult::Status::Success, frame.size(), frame.size()};
   }
 };
 
-using Clock = std::chrono::steady_clock;
-using namespace std::chrono_literals;
+using Manager = ecml::master::TransactionManager<ScriptedTransport>;
+constexpr auto no_timeout = Manager::Deadline::max();
+constexpr auto already_expired = Manager::Deadline::min();
 
-class TransactionManagerTest : public ::testing::Test {
+class OfflineTransactionTest : public ::testing::Test {
 protected:
-  ecml::protocol::MacAddress dst_{
-      makeArrayOfBytes(0x01, 0x02, 0x03, 0x04, 0x05, 0x06)};
-  ecml::protocol::MacAddress src_{
-      makeArrayOfBytes(0x11, 0x12, 0x13, 0x14, 0x15, 0x16)};
-  MockTransport transport_{};
-  ecml::master::TransactionManager<MockTransport> mgr_{transport_, dst_, src_};
+  ScriptedWire wire_;
+  Manager manager_{ScriptedTransport{wire_}, source_mac, destination_mac};
+  std::array<std::byte, 2> read_buffer_{};
+  std::array<std::byte, 2> process_buffer_{std::byte{0xBA}, std::byte{0xBE}};
 
-  static std::vector<std::byte> makeBytes(std::initializer_list<uint8_t> vals) {
-    std::vector<std::byte> out;
-    out.reserve(vals.size());
-    for (uint8_t v : vals) {
-      out.push_back(static_cast<std::byte>(v));
-    }
-    return out;
+  DatagramRequest fixedRead() {
+    return {CommandType::FPRD, read_buffer_, 0x01301001, 1};
   }
 
-  static void setFrameWkc(std::span<std::byte> frame, uint16_t wkc) {
-    auto parsed = ecml::protocol::FrameParser::create(frame);
-    ASSERT_TRUE(parsed.ok());
-    while (true) {
-      auto next = parsed.parser->nextDatagram();
-      if (next.done() || !next.ok()) {
-        break;
-      }
-      (void)wkc;
-    }
+  std::array<DatagramRequest, 2> readBatch() {
+    return {{{CommandType::LRW, process_buffer_, 0x10203040, 3}, fixedRead()}};
   }
 };
 
-TEST_F(TransactionManagerTest, SuccessSingleAndBatchRequests) {
-  auto rx_buf = makeBytes({0x00, 0x00});
-  std::array<ecml::master::DatagramRequest, 1> single_req{{
-      ecml::master::DatagramRequest{
-          .command = ecml::protocol::CommandType::LRD,
-          .buffer = rx_buf,
-          .address = 0x1000,
-          .expected_wkc = 0,
-      },
-  }};
+TEST_F(OfflineTransactionTest, SendsFixedAddressReadAndCopiesReply) {
+  EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
+  EXPECT_EQ(wire_.receive_calls, 0U);
+  const std::array requests{fixedRead()};
+  wire_.incoming.emplace_back(read_reply);
 
-  transport_.handler = [](std::span<std::byte> frame) {
-    (void)frame;
-    return true;
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  ASSERT_EQ(wire_.send_attempts.size(), 1U);
+  EXPECT_TRUE(std::ranges::equal(wire_.send_attempts.front(), read_request));
+  EXPECT_EQ(manager_.poll().status, PollStatus::Success);
+  EXPECT_EQ(read_buffer_, al_operational);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
+}
+
+TEST_F(OfflineTransactionTest, ExchangesChainedDatagramsInOrder) {
+  const auto requests = readBatch();
+  wire_.incoming.emplace_back(batch_reply);
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  ASSERT_EQ(wire_.send_attempts.size(), 1U);
+  EXPECT_TRUE(std::ranges::equal(wire_.send_attempts.front(), batch_request));
+  EXPECT_EQ(manager_.poll().status, PollStatus::Success);
+  constexpr std::array returned_process_data{std::byte{0x12}, std::byte{0x34}};
+  EXPECT_EQ(process_buffer_, returned_process_data);
+  EXPECT_EQ(read_buffer_, al_operational);
+}
+
+TEST_F(OfflineTransactionTest, RetriesNonblockingIoAndRejectsConcurrentSend) {
+  const std::array requests{fixedRead()};
+  wire_.send_results.push_back({TransportSendResult::Status::WouldBlock});
+  wire_.send_results.push_back({TransportSendResult::Status::Interrupted});
+  wire_.incoming.emplace_back(
+      TransportReceiveResult{TransportReceiveResult::Status::Interrupted});
+  wire_.incoming.emplace_back(
+      TransportReceiveResult{TransportReceiveResult::Status::WouldBlock});
+  wire_.incoming.emplace_back(read_reply);
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  EXPECT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Busy);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Pending);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Pending);
+  EXPECT_EQ(wire_.receive_calls, 0U);
+  EXPECT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Busy);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Pending);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Pending);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Success);
+  EXPECT_EQ(wire_.receive_calls, 3U);
+  ASSERT_EQ(wire_.send_attempts.size(), 3U);
+  for (const auto &attempt : wire_.send_attempts) {
+    EXPECT_TRUE(std::ranges::equal(attempt, read_request));
+  }
+  EXPECT_EQ(read_buffer_, al_operational);
+}
+
+TEST_F(OfflineTransactionTest, PendingSendTimesOutWithoutRetrying) {
+  const std::array requests{fixedRead()};
+  wire_.send_results.push_back({TransportSendResult::Status::WouldBlock});
+
+  ASSERT_EQ(manager_.send(requests, already_expired).status,
+            SendStatus::Success);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Timeout);
+  EXPECT_EQ(wire_.send_attempts.size(), 1U);
+  EXPECT_EQ(wire_.receive_calls, 0U);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
+}
+
+TEST_F(OfflineTransactionTest, PendingReceiveTimesOutWithoutConsumingAReply) {
+  const std::array requests{fixedRead()};
+  wire_.incoming.emplace_back(read_reply);
+
+  ASSERT_EQ(manager_.send(requests, already_expired).status,
+            SendStatus::Success);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Timeout);
+  EXPECT_EQ(wire_.receive_calls, 0U);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
+}
+
+TEST_F(OfflineTransactionTest, ReportsImmediateTransportSendFailure) {
+  const std::array requests{fixedRead()};
+  wire_.send_results.push_back(
+      {TransportSendResult::Status::SystemError, 0, EIO});
+
+  const auto result = manager_.send(requests, no_timeout);
+  EXPECT_EQ(result.status, SendStatus::SendError);
+  EXPECT_EQ(result.system_errno, EIO);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
+
+  wire_.incoming.emplace_back(read_reply);
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Success);
+}
+
+TEST_F(OfflineTransactionTest, ReportsTransportFailureDuringSendRetry) {
+  const std::array requests{fixedRead()};
+  wire_.send_results.push_back({TransportSendResult::Status::WouldBlock});
+  wire_.send_results.push_back(
+      {TransportSendResult::Status::SystemError, 0, EIO});
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  const auto result = manager_.poll();
+  EXPECT_EQ(result.status, PollStatus::SendError);
+  EXPECT_EQ(result.system_errno, EIO);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
+}
+
+TEST_F(OfflineTransactionTest, ReportsTransportReceiveFailures) {
+  const std::array requests{fixedRead()};
+  const std::array faults{
+      TransportReceiveResult{TransportReceiveResult::Status::SystemError, 0,
+                             0, EIO},
+      TransportReceiveResult{TransportReceiveResult::Status::Truncated, 0,
+                             1600},
+  };
+  for (const auto fault : faults) {
+    wire_.incoming.emplace_back(fault);
+    ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+    const auto result = manager_.poll();
+    EXPECT_EQ(result.status, PollStatus::ReceiveError);
+    EXPECT_EQ(result.system_errno, fault.system_errno);
+    EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
+  }
+  constexpr std::array<std::byte, 2> untouched{};
+  EXPECT_EQ(read_buffer_, untouched);
+}
+
+TEST_F(OfflineTransactionTest, IgnoresNonEthercatTrafficAndPreviousReply) {
+  const std::array requests{fixedRead()};
+  wire_.incoming.emplace_back(read_reply);
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  ASSERT_EQ(manager_.poll().status, PollStatus::Success);
+  read_buffer_.fill(std::byte{0});
+
+  auto arp = read_reply;
+  arp[ether_type_offset] = std::byte{0x08};
+  arp[ether_type_offset + 1] = std::byte{0x06};
+  auto current_reply = read_reply;
+  current_reply[first_datagram_index_offset] = std::byte{0x01};
+  wire_.incoming.emplace_back(arp);
+  wire_.incoming.emplace_back(read_reply);
+  wire_.incoming.emplace_back(current_reply);
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Pending);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Pending);
+  constexpr std::array<std::byte, 2> untouched{};
+  EXPECT_EQ(read_buffer_, untouched);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Success);
+  EXPECT_EQ(read_buffer_, al_operational);
+}
+
+TEST_F(OfflineTransactionTest, RejectsReplyWithTruncatedEthercatPayload) {
+  const std::array requests{fixedRead()};
+  auto corrupted = read_reply;
+  corrupted[ethercat_length_offset] = std::byte{0x7F};
+  wire_.incoming.emplace_back(corrupted);
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  EXPECT_EQ(manager_.poll().status, PollStatus::CorruptedFrame);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
+}
+
+TEST_F(OfflineTransactionTest, RejectsWrongRegisterInSecondDatagram) {
+  const auto requests = readBatch();
+  auto wrong_register = batch_reply;
+  wrong_register[second_datagram_register_offset] = std::byte{0x31};
+  wire_.incoming.emplace_back(wrong_register);
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  const auto result = manager_.poll();
+  EXPECT_EQ(result.status, PollStatus::ResponseMismatch);
+  EXPECT_EQ(result.failed_index, 1U);
+}
+
+TEST_F(OfflineTransactionTest, RejectsReplyFromADifferentFixedStation) {
+  const std::array requests{fixedRead()};
+  auto wrong_station = read_reply;
+  wrong_station[first_datagram_adp_offset] = std::byte{0x02};
+  wire_.incoming.emplace_back(wrong_station);
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  EXPECT_EQ(manager_.poll().status, PollStatus::ResponseMismatch);
+  constexpr std::array<std::byte, 2> untouched{};
+  EXPECT_EQ(read_buffer_, untouched);
+}
+
+TEST_F(OfflineTransactionTest, WorkingCounterFailureLeavesAllBuffersUnchanged) {
+  const auto requests = readBatch();
+  const auto original_process_data = process_buffer_;
+  const auto original_read_data = read_buffer_;
+  auto wrong_wkc = batch_reply;
+  wrong_wkc[second_datagram_wkc_offset] = std::byte{0x00};
+  wire_.incoming.emplace_back(wrong_wkc);
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  const auto result = manager_.poll();
+  EXPECT_EQ(result.status, PollStatus::WkcMismatch);
+  EXPECT_EQ(result.actual_wkc, 0U);
+  EXPECT_EQ(result.failed_index, 1U);
+  EXPECT_EQ(process_buffer_, original_process_data);
+  EXPECT_EQ(read_buffer_, original_read_data);
+  EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
+}
+
+TEST_F(OfflineTransactionTest, AcceptsAdpChangeInAutoIncrementReply) {
+  const std::array requests{
+      DatagramRequest{CommandType::APRD, read_buffer_, 0x0130FFFF, 1}};
+  // Two slaves advance ADP from 0xFFFF to 0x0001. The second slave answers.
+  constexpr auto reply = wireFrame({
+      0x0E, 0x10,
+      0x01, 0x00, 0x01, 0x00, 0x30, 0x01, 0x02, 0x00, 0x00, 0x00,
+      0x04, 0x00, 0x01, 0x00,
+  });
+  wire_.incoming.emplace_back(reply);
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  ASSERT_EQ(manager_.poll().status, PollStatus::Success);
+  constexpr std::array al_safe_operational{std::byte{0x04}, std::byte{0x00}};
+  EXPECT_EQ(read_buffer_, al_safe_operational);
+}
+
+TEST_F(OfflineTransactionTest, AcceptsAdpChangeInBroadcastReply) {
+  const std::array requests{
+      DatagramRequest{CommandType::BRD, read_buffer_, 0x01300000, 2}};
+  constexpr auto reply = wireFrame({
+      0x0E, 0x10,
+      0x07, 0x00, 0x02, 0x00, 0x30, 0x01, 0x02, 0x00, 0x00, 0x00,
+      0x0C, 0x00, 0x02, 0x00,
+  });
+  wire_.incoming.emplace_back(reply);
+
+  ASSERT_EQ(manager_.send(requests, no_timeout).status, SendStatus::Success);
+  ASSERT_EQ(manager_.poll().status, PollStatus::Success);
+  constexpr std::array combined_al_status{std::byte{0x0C}, std::byte{0x00}};
+  EXPECT_EQ(read_buffer_, combined_al_status);
+}
+
+TEST_F(OfflineTransactionTest, RejectsAnOversizedBatchWithoutSendingAPrefix) {
+  std::array<std::byte, 1486> full_frame_payload{};
+  const std::array requests{
+      DatagramRequest{CommandType::LRW, full_frame_payload, 0x10203040, 3},
+      fixedRead(),
   };
 
-  const auto deadline = Clock::now() + 100ms;
-  const auto send_res = mgr_.send(single_req, deadline);
-  ASSERT_EQ(send_res.status, ecml::master::SendResult::Status::Success);
-
-  const auto poll_res = mgr_.poll();
-  EXPECT_EQ(poll_res.status, ecml::master::PollResult::Status::Success);
-  EXPECT_GE(poll_res.roundtrip_time, 0ns);
-
-  auto batch_rx_0 = makeBytes({0xAA});
-  auto batch_rx_1 = makeBytes({0xBB, 0xCC});
-  std::array<ecml::master::DatagramRequest, 2> batch_req{{
-      {.command = ecml::protocol::CommandType::LRD,
-       .buffer = batch_rx_0,
-       .address = 0x2000,
-       .expected_wkc = 0},
-      {.command = ecml::protocol::CommandType::LRD,
-       .buffer = batch_rx_1,
-       .address = 0x2010,
-       .expected_wkc = 0},
-  }};
-
-  const auto batch_send = mgr_.send(batch_req, Clock::now() + 100ms);
-  ASSERT_EQ(batch_send.status, ecml::master::SendResult::Status::Success);
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Success);
-  EXPECT_EQ(batch_rx_0[0], std::byte{0xAA});
-  EXPECT_EQ(batch_rx_1[0], std::byte{0xBB});
-  EXPECT_EQ(batch_rx_1[1], std::byte{0xCC});
+  const auto result = manager_.send(requests, no_timeout);
+  EXPECT_EQ(result.status, SendStatus::FrameOverflow);
+  EXPECT_EQ(result.failed_index, 1U);
+  EXPECT_TRUE(wire_.send_attempts.empty());
+  EXPECT_EQ(manager_.poll().status, PollStatus::Idle);
 }
 
-TEST_F(TransactionManagerTest, WouldBlockOnSendAndReceive) {
-  auto rx_buf = makeBytes({0x42});
-  std::array<ecml::master::DatagramRequest, 1> req{{
-      {.command = ecml::protocol::CommandType::LRD,
-       .buffer = rx_buf,
-       .address = 0x1000,
-       .expected_wkc = 0},
-  }};
-
-  transport_.send_queue.push_back(
-      {ecml::network::SendResult::Status::WouldBlock});
-  transport_.send_queue.push_back(
-      {ecml::network::SendResult::Status::WouldBlock});
-  transport_.send_queue.push_back(
-      {ecml::network::SendResult::Status::WouldBlock});
-
-  transport_.recv_queue.push_back(
-      {ecml::network::ReceiveResult::Status::WouldBlock});
-  transport_.recv_queue.push_back(
-      {ecml::network::ReceiveResult::Status::WouldBlock});
-
-  const auto send_res = mgr_.send(req, Clock::now() + 200ms);
-  ASSERT_EQ(send_res.status, ecml::master::SendResult::Status::Success);
-
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Pending);
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Pending);
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Pending);
-
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Pending);
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Pending);
-
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Success);
-  EXPECT_EQ(rx_buf[0], std::byte{0x42});
-}
-
-TEST_F(TransactionManagerTest, InterruptedOnSendAndReceiveStaysPending) {
-  auto rx_buf = makeBytes({0x77});
-  std::array<ecml::master::DatagramRequest, 1> req{{
-      {.command = ecml::protocol::CommandType::LRD,
-       .buffer = rx_buf,
-       .address = 0x1000,
-       .expected_wkc = 0},
-  }};
-
-  transport_.send_queue.push_back(
-      {ecml::network::SendResult::Status::Interrupted});
-  transport_.send_queue.push_back(
-      {ecml::network::SendResult::Status::Interrupted});
-  transport_.send_queue.push_back(
-      {ecml::network::SendResult::Status::Success, 0});
-
-  transport_.recv_queue.push_back(
-      {ecml::network::ReceiveResult::Status::Interrupted});
-
-  const auto send_res = mgr_.send(req, Clock::now() + 200ms);
-  ASSERT_EQ(send_res.status, ecml::master::SendResult::Status::Success);
-
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Pending);
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Pending);
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Pending);
-  EXPECT_EQ(mgr_.poll().status, ecml::master::PollResult::Status::Success);
-  EXPECT_EQ(rx_buf[0], std::byte{0x77});
-}
+} // namespace
