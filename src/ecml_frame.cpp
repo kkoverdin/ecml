@@ -3,7 +3,6 @@
 namespace {
 
 constexpr size_t min_ethernet_frame_size = 60;
-constexpr size_t max_datagrams_total_bytes = 1498;
 constexpr uint8_t lower_byte_mask = 0xFF;
 constexpr uint8_t byte_shift = 8;
 constexpr uint8_t seventh_bit_mask = 0x80;
@@ -47,10 +46,6 @@ FrameBuilder::addDatagram(const DatagramHeader &header,
     return FrameBuilderAddDatagramStatus::PayloadTooLarge;
   }
   size_t datagram_size = DatagramHeader::size + payload.size() + 2;
-  if (write_cursor_ - FrameConstants::total_header_size + datagram_size >
-      max_datagrams_total_bytes) {
-    return FrameBuilderAddDatagramStatus::LengthLimitExceeded;
-  }
   if (write_cursor_ + datagram_size >
       std::min(raw_frame_.size(), FrameConstants::max_frame_size)) {
     return FrameBuilderAddDatagramStatus::MtuExceeded;

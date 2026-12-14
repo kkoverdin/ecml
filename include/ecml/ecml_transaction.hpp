@@ -260,6 +260,20 @@ TransactionManager<transport>::buildTxFrame(
   return {SendResult::Status::Success, *fin_res.frame};
 }
 
+namespace {
+
+bool checkAddress(uint32_t header_address, uint32_t request_address,
+                  protocol::CommandType command) {
+  if (command == protocol::CommandType::FPRD ||
+      command == protocol::CommandType::FPWR ||
+      command == protocol::CommandType::FRMW) {
+    return header_address == request_address;
+  }
+  return (header_address >> 16) == (request_address >> 16);
+}
+
+} // namespace
+
 template <network::PacketTransport transport>
 std::optional<PollResult>
 TransactionManager<transport>::verifyAndExtractResponse(
@@ -293,7 +307,8 @@ TransactionManager<transport>::verifyAndExtractResponse(
     }
     if (header.idx != static_cast<uint8_t>(base_idx + i) ||
         header.cmd != requests[i].command ||
-        header.address != requests[i].address ||
+        !checkAddress(header.address, requests[i].address,
+                      requests[i].command) ||
         datagram.data().size() != requests[i].buffer.size()) {
       return PollResult{.status = PollResult::Status::ResponseMismatch,
                         .failed_index = i};
