@@ -7,6 +7,17 @@
 namespace ecml {
 
 constexpr auto default_tm{std::chrono::milliseconds{100}};
+constexpr uint8_t error_bit_mask = 0x10;
+constexpr uint8_t low_byte_mask = 0x0F;
+constexpr uint8_t init_mask = 0x01;
+constexpr uint8_t pre_op_mask = 0x02;
+constexpr uint8_t safe_op_mask = 0x04;
+constexpr uint8_t op_mask = 0x08;
+constexpr uint32_t sdo_obj_not_found = 0x06020000;
+constexpr uint32_t sdo_access_denied = 0x06010000;
+constexpr uint32_t sdo_subindex_not_found = 0x06090011;
+constexpr uint32_t sdo_invalid_size = 0x06070010;
+constexpr uint32_t sdo_read_only = 0x06010002;
 
 struct MasterConfig {
   protocol::MacAddress source;
@@ -15,15 +26,163 @@ struct MasterConfig {
   std::chrono::nanoseconds default_timeout{default_tm};
 };
 
-struct TransferResult {};
+struct TransferResult {
+  enum class Status : uint8_t {
+    Success,
+    SendError,
+    ReceiveError,
+    Timeout,
+    CorruptedFrame,
+    ResponseMismatch,
+    WkcMismatch,
+    BadInput
+  };
+  Status status{Status::Success};
+  uint16_t actual_wkc{};
+  int system_errno{};
+  std::chrono::nanoseconds roundtrip{};
+  [[nodiscard]] bool ok() const { return status == Status::Success; }
+};
 
-struct AlStateResult {};
+struct AlStateResult {
+  enum class Status : uint8_t {
+    Success,               // transition succeeded, target reached
+    WriteError,            // APWR AL Control
+    ReadError,             // APRD AL Status
+    Timeout,               // state didn't settle before deadline
+    TransitionRejected,    // AL Status has Error bit see al_status_code
+    InvalidRequestedState, // target not in {INIT, PREOP, SAFEOP, OP}
+  };
+  Status status{Status::Success};
+  uint16_t actual_state{}; // low 4 bits of AL Status (INIT/PREOP/SAFEOP/OP)
+  uint16_t al_status_full{};
+  uint16_t al_status_code{}; // from 0x0134
+  int system_errno{};
+  std::chrono::nanoseconds roundtrip{};
 
-struct SdoReadResult {};
+  [[nodiscard]] bool ok() const noexcept { return status == Status::Success; }
+  [[nodiscard]] bool errorBit() const noexcept {
+    return (al_status_full & error_bit_mask) != 0;
+  }
+  [[nodiscard]] bool isInit() const noexcept {
+    return (actual_state & low_byte_mask) == init_mask;
+  }
+  [[nodiscard]] bool isPreOp() const noexcept {
+    return (actual_state & low_byte_mask) == pre_op_mask;
+  }
+  [[nodiscard]] bool isSafeOp() const noexcept {
+    return (actual_state & low_byte_mask) == safe_op_mask;
+  }
+  [[nodiscard]] bool isOp() const noexcept {
+    return (actual_state & low_byte_mask) == op_mask;
+  }
+};
 
-struct SdoWriteResult {};
+struct SdoReadResult {
+  enum class Status : uint8_t {
+    Success,
+    TransferError, // underlying APRD/APWR failed
+    Timeout,       // mailbox didnt respond
+    ProtocolError, // wrong mailbox type / wrong SDO command byte
+    SdoAbort,      // slave returned abort
+    SizeMismatch,  // expedited size not in [1..4]
+  };
+  Status status{Status::Success};
+  // vector for simplicity doesnt affect efficiency since sdo is not RT
+  std::vector<std::byte> data; // valid on Success empty otherwise
+  uint32_t abort_code{};       // valid on SdoAbort
+  int system_errno{};
+  std::chrono::nanoseconds roundtrip{};
 
-struct CyclicResult {};
+  [[nodiscard]] bool ok() const noexcept { return status == Status::Success; }
+  // some Error codes see ETG.1000
+  [[nodiscard]] bool isObjectNotFound() const noexcept {
+    return status == Status::SdoAbort && abort_code == sdo_obj_not_found;
+  }
+  [[nodiscard]] bool isAccessDenied() const noexcept {
+    return status == Status::SdoAbort && abort_code == sdo_access_denied;
+  }
+  [[nodiscard]] bool isSubindexNotFound() const noexcept {
+    return status == Status::SdoAbort && abort_code == sdo_subindex_not_found;
+  }
+  [[nodiscard]] bool isInvalidSize() const noexcept {
+    return status == Status::SdoAbort && abort_code == sdo_invalid_size;
+  }
+};
+
+struct SdoWriteResult {
+  enum class Status : uint8_t {
+    Success,
+    TransferError,
+    Timeout,
+    ProtocolError,
+    SdoAbort,
+  };
+  Status status{Status::Success};
+  uint32_t abort_code{};
+  int system_errno{};
+  std::chrono::nanoseconds roundtrip{};
+
+  [[nodiscard]] bool ok() const noexcept { return status == Status::Success; }
+  [[nodiscard]] bool isObjectNotFound() const noexcept {
+    return status == Status::SdoAbort && abort_code == sdo_obj_not_found;
+  }
+  [[nodiscard]] bool isAccessDenied() const noexcept {
+    return status == Status::SdoAbort && abort_code == sdo_access_denied;
+  }
+  [[nodiscard]] bool isSubindexNotFound() const noexcept {
+    return status == Status::SdoAbort && abort_code == sdo_subindex_not_found;
+  }
+  [[nodiscard]] bool isInvalidSize() const noexcept {
+    return status == Status::SdoAbort && abort_code == sdo_invalid_size;
+  }
+  [[nodiscard]] bool isReadOnly() const noexcept {
+    return status == Status::SdoAbort && abort_code == sdo_read_only;
+  }
+};
+
+struct CyclicResult {
+  enum class Status : uint8_t {
+    Success,
+    SendError,
+    Timeout,
+    ReceiveError,
+    CorruptedFrame,
+    ResponseMismatch,
+    WkcMismatch,      // actual_wkc != expected — slave(s) dropped
+    TruncatedPayload, // LRW payload shorter than configured PDO size
+  };
+  Status status{Status::Success};
+  uint16_t actual_wkc{};
+  uint16_t inputs{}; // read data from input PDO
+  int system_errno{};
+  std::chrono::nanoseconds roundtrip{};
+
+  [[nodiscard]] bool ok() const noexcept { return status == Status::Success; }
+};
+
+inline TransferResult::Status
+mapPollStatus(master::PollResult::Status status) noexcept {
+  switch (status) {
+  case master::PollResult::Status::Success:
+    return TransferResult::Status::Success;
+  case master::PollResult::Status::Timeout:
+    return TransferResult::Status::Timeout;
+  case master::PollResult::Status::SendError:
+    return TransferResult::Status::SendError;
+  case master::PollResult::Status::ReceiveError:
+    return TransferResult::Status::ReceiveError;
+  case master::PollResult::Status::CorruptedFrame:
+    return TransferResult::Status::CorruptedFrame;
+  case master::PollResult::Status::ResponseMismatch:
+    return TransferResult::Status::ResponseMismatch;
+  case master::PollResult::Status::WkcMismatch:
+    return TransferResult::Status::WkcMismatch;
+    // Idle, Pending
+  default:
+    return TransferResult::Status::SendError;
+  }
+}
 
 template <network::PacketTransport Transport> class Master {
 public:
