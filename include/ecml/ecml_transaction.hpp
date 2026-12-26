@@ -105,7 +105,8 @@ private:
   enum class State : uint8_t { Idle, PendingSend, PendingReceive };
   State state_{State::Idle};
   size_t active_tx_size_{};
-  size_t active_base_idx_{};
+  uint8_t active_base_idx_{};
+  uint16_t last_actual_wkc_{};
   Deadline active_deadline_;
   Deadline active_start_time_;
   std::span<const DatagramRequest> requests_;
@@ -121,7 +122,7 @@ private:
   [[nodiscard]] std::optional<PollResult>
   verifyAndExtractResponse(std::span<const std::byte> rx_frame,
                            std::span<const DatagramRequest> requests,
-                           uint8_t base_idx) const noexcept;
+                           uint8_t base_idx) noexcept;
 };
 
 template <network::PacketTransport transport>
@@ -143,7 +144,7 @@ TransactionManager<transport>::send(std::span<const DatagramRequest> requests,
   active_tx_size_ = build_res.buffer.size();
   active_deadline_ = deadline;
   active_base_idx_ = next_idx_;
-  next_idx_ += requests.size();
+  next_idx_ = static_cast<uint8_t>(next_idx_ + requests.size());
   requests_ = requests;
   if (send_res.ok()) {
     active_start_time_ = Clock::now();
@@ -206,7 +207,7 @@ PollResult TransactionManager<transport>::poll() noexcept {
     if (response->status != PollResult::Status::Success) {
       return response.value();
     }
-    return {PollResult::Status::Success, 0, 0, 0,
+    return {PollResult::Status::Success, last_actual_wkc_, 0, 0,
             Clock::now() - active_start_time_};
   }
   }
@@ -255,8 +256,7 @@ template <network::PacketTransport transport>
 std::optional<PollResult>
 TransactionManager<transport>::verifyAndExtractResponse(
     std::span<const std::byte> rx_frame,
-    std::span<const DatagramRequest> requests,
-    uint8_t base_idx) const noexcept {
+    std::span<const DatagramRequest> requests, uint8_t base_idx) noexcept {
   auto create_res = protocol::FrameParser::create(rx_frame);
   if (!create_res.ok()) {
     if (create_res.status ==
@@ -289,9 +289,13 @@ TransactionManager<transport>::verifyAndExtractResponse(
       return PollResult{.status = PollResult::Status::ResponseMismatch,
                         .failed_index = i};
     }
-    if (datagram.wkc() != requests[i].expected_wkc) {
+    const auto wkc = datagram.wkc();
+    if (i == 0) {
+      last_actual_wkc_ = wkc;
+    }
+    if (wkc != requests[i].expected_wkc) {
       return PollResult{.status = PollResult::Status::WkcMismatch,
-                        .actual_wkc = datagram.wkc(),
+                        .actual_wkc = wkc,
                         .failed_index = i};
     }
     extracted_payloads[i] = datagram.data();

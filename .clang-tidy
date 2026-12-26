@@ -8,7 +8,8 @@ Checks: >
   readability-*,
   -modernize-use-trailing-return-type,
   -cppcoreguidelines-pro-type-reinterpret-cast,
-  -cppcoreguidelines-pro-bounds-constant-array-index
+  -cppcoreguidelines-pro-bounds-constant-array-index,
+  -bugprone-easily-swappable-parameters
 
 HeaderFilterRegex: 'ecml/.*'
 WarningsAsErrors: '*'

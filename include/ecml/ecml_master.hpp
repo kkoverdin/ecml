@@ -9,6 +9,7 @@ namespace ecml {
 constexpr auto default_tm{std::chrono::milliseconds{100}};
 constexpr uint8_t error_bit_mask = 0x10;
 constexpr uint8_t low_byte_mask = 0x0F;
+constexpr uint8_t byte_shift = 8;
 constexpr uint8_t init_mask = 0x01;
 constexpr uint8_t pre_op_mask = 0x02;
 constexpr uint8_t safe_op_mask = 0x04;
@@ -149,8 +150,7 @@ struct CyclicResult {
     ReceiveError,
     CorruptedFrame,
     ResponseMismatch,
-    WkcMismatch,      // actual_wkc != expected — slave(s) dropped
-    TruncatedPayload, // LRW payload shorter than configured PDO size
+    WkcMismatch // actual_wkc != expected — slave(s) dropped
   };
   Status status{Status::Success};
   uint16_t actual_wkc{};
@@ -181,6 +181,28 @@ mapPollStatus(master::PollResult::Status status) noexcept {
     // Idle, Pending
   default:
     return TransferResult::Status::SendError;
+  }
+}
+
+inline CyclicResult::Status
+mapPollStatusCyclic(master::PollResult::Status status) noexcept {
+  switch (status) {
+  case master::PollResult::Status::Success:
+    return CyclicResult::Status::Success;
+  case master::PollResult::Status::Timeout:
+    return CyclicResult::Status::Timeout;
+  case master::PollResult::Status::SendError:
+    return CyclicResult::Status::SendError;
+  case master::PollResult::Status::ReceiveError:
+    return CyclicResult::Status::ReceiveError;
+  case master::PollResult::Status::CorruptedFrame:
+    return CyclicResult::Status::CorruptedFrame;
+  case master::PollResult::Status::ResponseMismatch:
+    return CyclicResult::Status::ResponseMismatch;
+  case master::PollResult::Status::WkcMismatch:
+    return CyclicResult::Status::WkcMismatch;
+  default:
+    return CyclicResult::Status::SendError;
   }
 }
 
@@ -251,7 +273,7 @@ public:
 
   [[nodiscard]] CyclicResult cyclicExchange(uint16_t outputs,
                                             uint32_t logical_address,
-                                            uint16_t expected_ekc,
+                                            uint16_t expected_wkc,
                                             Deadline deadline) noexcept;
 
 private:
@@ -259,5 +281,76 @@ private:
   master::TransactionManager<Transport> txn_;
   MasterConfig config_;
 };
+
+template <network::PacketTransport Transport>
+TransferResult Master<Transport>::transfer(protocol::CommandType cmd,
+                                           uint32_t address,
+                                           std::span<std::byte> data,
+                                           Deadline deadline) noexcept {
+  master::DatagramRequest req{.command = cmd,
+                              .buffer = data,
+                              .address = address,
+                              .expected_wkc = config_.default_expected_wkc};
+  auto send_res = txn_.send(std::span{&req, 1}, deadline);
+  if (!send_res.ok()) {
+    return {.status = TransferResult::Status::SendError,
+            .actual_wkc = 0,
+            .system_errno = send_res.system_errno,
+            .roundtrip = {}};
+  }
+  for (;;) {
+    auto poll = txn_.poll();
+    if (poll.status == master::PollResult::Status::Pending) {
+      continue;
+    }
+    return {.status = mapPollStatus(poll.status),
+            .actual_wkc = poll.actual_wkc,
+            .system_errno = poll.system_errno,
+            .roundtrip = poll.roundtrip_time};
+  }
+}
+
+template <network::PacketTransport Transport>
+CyclicResult Master<Transport>::cyclicExchange(uint16_t outputs,
+                                               uint32_t logical_address,
+                                               uint16_t expected_wkc,
+                                               Deadline deadline) noexcept {
+  std::array<std::byte, 4> payload{};
+  payload[0] = static_cast<std::byte>(outputs & low_byte_mask);
+  payload[1] = static_cast<std::byte>(outputs >> byte_shift);
+  master::DatagramRequest req{.command = protocol::CommandType::LRW,
+                              .buffer = std::span<std::byte>{payload},
+                              .address = logical_address,
+                              .expected_wkc = expected_wkc};
+  auto send_res = txn_.send(std::span{&req, 1}, deadline);
+  if (!send_res.ok()) {
+    return {.status = CyclicResult::Status::SendError,
+            .actual_wkc = 0,
+            .inputs = 0,
+            .system_errno = send_res.system_errno,
+            .roundtrip = {}};
+  }
+  master::PollResult poll;
+  for (;;) {
+    poll = txn_.poll();
+    if (poll.status != master::PollResult::Status::Pending) {
+      break;
+    }
+  }
+  if (poll.status != master::PollResult::Status::Success) {
+    return {.status = mapPollStatusCyclic(poll.status),
+            .actual_wkc = poll.actual_wkc,
+            .inputs = 0,
+            .system_errno = poll.system_errno,
+            .roundtrip = poll.roundtrip_time};
+  }
+  const uint16_t inputs = static_cast<uint16_t>(payload[2]) |
+                          (static_cast<uint16_t>(payload[3]) << byte_shift);
+  return {.status = CyclicResult::Status::Success,
+          .actual_wkc = poll.actual_wkc,
+          .inputs = inputs,
+          .system_errno = 0,
+          .roundtrip = poll.roundtrip_time};
+}
 
 } // namespace ecml
