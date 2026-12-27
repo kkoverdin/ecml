@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 
 #include "ecml/ecml_frame.hpp"
 #include "ecml/ecml_rawsocket.hpp"
@@ -125,6 +126,13 @@ private:
                            uint8_t base_idx) noexcept;
 };
 
+template <network::PacketTransport Transport>
+TransactionManager<Transport>::TransactionManager(
+    Transport transport, protocol::MacAddress source,
+    protocol::MacAddress destination) noexcept
+    : transport_{std::move(transport)}, source_{source},
+      destination_{destination} {}
+
 template <network::PacketTransport transport>
 SendResult
 TransactionManager<transport>::send(std::span<const DatagramRequest> requests,
@@ -134,7 +142,7 @@ TransactionManager<transport>::send(std::span<const DatagramRequest> requests,
   }
   const auto build_res = buildTxFrame(requests, next_idx_);
   if (build_res.status != SendResult::Status::Success) {
-    return build_res;
+    return {build_res.status, build_res.failed_index};
   }
   const auto send_res = transport_.send(build_res.buffer);
   if (send_res.status == network::SendResult::Status::SystemError ||
@@ -211,6 +219,7 @@ PollResult TransactionManager<transport>::poll() noexcept {
             Clock::now() - active_start_time_};
   }
   }
+  return {PollResult::Status::Idle};
 }
 
 template <network::PacketTransport transport>
@@ -252,6 +261,20 @@ TransactionManager<transport>::buildTxFrame(
   return {SendResult::Status::Success, *fin_res.frame};
 }
 
+namespace {
+
+bool checkAddress(uint32_t header_address, uint32_t request_address,
+                  protocol::CommandType command) {
+  if (command == protocol::CommandType::FPRD ||
+      command == protocol::CommandType::FPWR ||
+      command == protocol::CommandType::FRMW) {
+    return header_address == request_address;
+  }
+  return (header_address >> 16) == (request_address >> 16);
+}
+
+} // namespace
+
 template <network::PacketTransport transport>
 std::optional<PollResult>
 TransactionManager<transport>::verifyAndExtractResponse(
@@ -284,7 +307,8 @@ TransactionManager<transport>::verifyAndExtractResponse(
     }
     if (header.idx != static_cast<uint8_t>(base_idx + i) ||
         header.cmd != requests[i].command ||
-        header.address != requests[i].address ||
+        !checkAddress(header.address, requests[i].address,
+                      requests[i].command) ||
         datagram.data().size() != requests[i].buffer.size()) {
       return PollResult{.status = PollResult::Status::ResponseMismatch,
                         .failed_index = i};
