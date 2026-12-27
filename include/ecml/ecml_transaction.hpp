@@ -28,6 +28,8 @@ concept PacketTransport =
 
 namespace ecml::master {
 
+constexpr uint8_t byte_shift = 8;
+
 struct DatagramRequest {
   ecml::protocol::CommandType command{0x00};
   std::span<std::byte> buffer;
@@ -270,7 +272,8 @@ bool checkAddress(uint32_t header_address, uint32_t request_address,
       command == protocol::CommandType::FRMW) {
     return header_address == request_address;
   }
-  return (header_address >> 16) == (request_address >> 16);
+  return (header_address >> 2 * byte_shift) ==
+         (request_address >> 2 * byte_shift);
 }
 
 } // namespace

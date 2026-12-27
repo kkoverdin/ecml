@@ -92,9 +92,9 @@ namespace ecml::test {
 
 VirtualServo::VirtualServo() {
   write16(registers_, al_status, init);
-  registers_[0x0004] = 4; // FMMUs
-  registers_[0x0005] = 8; // SyncManagers
-  registers_[0x0008] = 4; // DC support
+  registers_[0x0004] = 4;              // FMMUs
+  registers_[0x0005] = 8;              // SyncManagers
+  registers_[0x0008] = 4;              // DC support
   write16(registers_, 0x0110, 0x0200); // Linked port 0
   write32(registers_, 0x0900, 1000);
   write32(registers_, system_time, static_cast<std::uint32_t>(clock_ns_));
@@ -106,11 +106,12 @@ VirtualServo::VirtualServo() {
   write16(eeprom_, 0x32, mailbox_size);
   write16(eeprom_, 0x34, mailbox_in);
   write16(eeprom_, 0x36, mailbox_size);
-  write16(eeprom_, 0x38, 4); // CoE
+  write16(eeprom_, 0x38, 4);  // CoE
   write16(eeprom_, 0x80, 41); // SyncManager SII category
   write16(eeprom_, 0x82, 16); // Category length in words
 
-  constexpr std::array addresses{mailbox_out, mailbox_in, output_pdo, input_pdo};
+  constexpr std::array addresses{mailbox_out, mailbox_in, output_pdo,
+                                 input_pdo};
   constexpr std::array<std::uint8_t, 4> controls{0x26, 0x22, 0x24, 0x20};
   for (std::size_t sm = 0; sm < addresses.size(); ++sm) {
     const auto offset = 0x84 + 8 * sm;
@@ -140,11 +141,13 @@ std::uint32_t VirtualServo::objectValue() const { return object_value_; }
 void VirtualServo::setAlState(std::uint16_t request) {
   const auto current = static_cast<std::uint16_t>(state() & 0x0F);
   const auto target = static_cast<std::uint16_t>(request & 0x0F);
-  if ((state() & al_error) != 0 && (request & al_error) == 0 && target != init) {
+  if ((state() & al_error) != 0 && (request & al_error) == 0 &&
+      target != init) {
     return;
   }
-  const bool pdo_configured = pdoAddress(output_sm, output_pdo, 2).has_value() &&
-                               pdoAddress(input_sm, input_pdo, 1).has_value();
+  const bool pdo_configured =
+      pdoAddress(output_sm, output_pdo, 2).has_value() &&
+      pdoAddress(input_sm, input_pdo, 1).has_value();
   const bool can_transition =
       target == current || target == init || target == pre_op ||
       (target == safe_op && current >= pre_op && pdo_configured) ||
@@ -153,8 +156,10 @@ void VirtualServo::setAlState(std::uint16_t request) {
     write16(registers_, al_status, target);
     write16(registers_, al_status_code, 0);
   } else {
-    write16(registers_, al_status, static_cast<std::uint16_t>(current | al_error));
-    write16(registers_, al_status_code, target == operational ? 0x001D : 0x0017);
+    write16(registers_, al_status,
+            static_cast<std::uint16_t>(current | al_error));
+    write16(registers_, al_status_code,
+            target == operational ? 0x001D : 0x0017);
   }
 }
 
@@ -187,7 +192,8 @@ void VirtualServo::respondToMailbox(std::span<const std::uint8_t> request) {
       value = subindex == 0 ? 1U : (index == 0x1C12 ? 0x1600U : 0x1A00U);
     } else if ((index == 0x1600 || index == 0x1A00) && subindex <= 1) {
       size = subindex == 0 ? 1 : 4;
-      value = subindex == 0 ? 1U : (index == 0x1600 ? 0x60400010U : 0x60410010U);
+      value =
+          subindex == 0 ? 1U : (index == 0x1600 ? 0x60400010U : 0x60410010U);
     } else if (index == demo_object && subindex == 0) {
       size = 4;
       value = object_value_;
@@ -219,7 +225,8 @@ void VirtualServo::writeRegisters(std::uint16_t address,
       write16(registers_, eeprom_control, 0x2000);
       return;
     }
-    const auto block = std::span(eeprom_).subspan(static_cast<std::size_t>(offset), 4);
+    const auto block =
+        std::span(eeprom_).subspan(static_cast<std::size_t>(offset), 4);
     std::ranges::copy(block, registers.subspan(eeprom_data).begin());
     write16(registers_, eeprom_control, 0);
   } else if (address == mailbox_out) {
@@ -229,8 +236,9 @@ void VirtualServo::writeRegisters(std::uint16_t address,
   }
 }
 
-std::optional<std::uint32_t> VirtualServo::pdoAddress(
-    std::uint16_t sm, std::uint16_t physical, std::uint8_t type) const {
+std::optional<std::uint32_t> VirtualServo::pdoAddress(std::uint16_t sm,
+                                                      std::uint16_t physical,
+                                                      std::uint8_t type) const {
   if (read16(registers_, sm) != physical || read16(registers_, sm + 2U) != 2 ||
       (registers_[sm + 6U] & 1) == 0) {
     return std::nullopt;
@@ -247,14 +255,15 @@ std::optional<std::uint32_t> VirtualServo::pdoAddress(
 }
 
 std::uint16_t VirtualServo::transferPdos(std::uint32_t address,
-                                        std::span<std::uint8_t> data) {
+                                         std::span<std::uint8_t> data) {
   ++process_frames;
   const auto al_state = static_cast<unsigned>(state() & 0x0F);
   const auto output = pdoAddress(output_sm, output_pdo, 2);
   const auto input = pdoAddress(input_sm, input_pdo, 1);
   if ((al_state != safe_op && al_state != operational) || !output || !input ||
       data.size() < 2 || *output < address || *input < address ||
-      *output - address > data.size() - 2 || *input - address > data.size() - 2) {
+      *output - address > data.size() - 2 ||
+      *input - address > data.size() - 2) {
     return 0;
   }
   if (al_state == operational) {
@@ -263,13 +272,13 @@ std::uint16_t VirtualServo::transferPdos(std::uint32_t address,
   write16(data, *input - address, input_word);
   clock_ns_ += sync0Cycle();
   write32(registers_, system_time, static_cast<std::uint32_t>(clock_ns_));
-  write32(registers_, system_time + 4, static_cast<std::uint32_t>(clock_ns_ >> 32));
+  write32(registers_, system_time + 4,
+          static_cast<std::uint32_t>(clock_ns_ >> 32));
   return process_wkc;
 }
 
 std::uint16_t VirtualServo::handleDatagram(std::uint8_t command,
-                                           std::uint16_t adp,
-                                           std::uint16_t ado,
+                                           std::uint16_t adp, std::uint16_t ado,
                                            std::span<std::uint8_t> data) {
   const auto logical = (static_cast<std::uint32_t>(ado) << 16) | adp;
   if (command == lrw) {
@@ -280,7 +289,8 @@ std::uint16_t VirtualServo::handleDatagram(std::uint8_t command,
     return 1;
   }
 
-  const bool addressed = adp != 0 && adp == read16(registers_, station_address_register);
+  const bool addressed =
+      adp != 0 && adp == read16(registers_, station_address_register);
   const bool write = command == bwr || (command == apwr && adp == 0) ||
                      (command == fpwr && addressed);
   const bool read = command == brd || (command == aprd && adp == 0) ||
@@ -292,7 +302,8 @@ std::uint16_t VirtualServo::handleDatagram(std::uint8_t command,
   if (write) {
     writeRegisters(ado, data);
   } else {
-    std::ranges::copy(std::span(registers_).subspan(ado, data.size()), data.begin());
+    std::ranges::copy(std::span(registers_).subspan(ado, data.size()),
+                      data.begin());
     if (ado == mailbox_in) {
       registers_[mailbox_status] &= static_cast<std::uint8_t>(~mailbox_full);
     }
@@ -300,7 +311,8 @@ std::uint16_t VirtualServo::handleDatagram(std::uint8_t command,
   return 1;
 }
 
-std::vector<std::uint8_t> VirtualServo::exchange(std::span<const std::uint8_t> frame) {
+std::vector<std::uint8_t>
+VirtualServo::exchange(std::span<const std::uint8_t> frame) {
   if (frame.size() < frame_header_size || frame.size() > max_frame_size ||
       frame[12] != 0x88 || frame[13] != 0xA4) {
     return {};

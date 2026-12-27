@@ -8,7 +8,8 @@ namespace ecml {
 
 constexpr auto default_tm{std::chrono::milliseconds{100}};
 constexpr uint8_t error_bit_mask = 0x10;
-constexpr uint8_t low_byte_mask = 0x0F;
+constexpr uint8_t byte_mask = 0xFF;
+constexpr uint8_t al_state_mask = 0x0F;
 constexpr uint8_t byte_shift = 8;
 constexpr uint8_t init_mask = 0x01;
 constexpr uint8_t pre_op_mask = 0x02;
@@ -66,16 +67,16 @@ struct AlStateResult {
     return (al_status_full & error_bit_mask) != 0;
   }
   [[nodiscard]] bool isInit() const noexcept {
-    return (actual_state & low_byte_mask) == init_mask;
+    return (actual_state & al_state_mask) == init_mask;
   }
   [[nodiscard]] bool isPreOp() const noexcept {
-    return (actual_state & low_byte_mask) == pre_op_mask;
+    return (actual_state & al_state_mask) == pre_op_mask;
   }
   [[nodiscard]] bool isSafeOp() const noexcept {
-    return (actual_state & low_byte_mask) == safe_op_mask;
+    return (actual_state & al_state_mask) == safe_op_mask;
   }
   [[nodiscard]] bool isOp() const noexcept {
-    return (actual_state & low_byte_mask) == op_mask;
+    return (actual_state & al_state_mask) == op_mask;
   }
 };
 
@@ -212,8 +213,7 @@ public:
     enum class Status : uint8_t {
       Success,
       InvalidSourceMac,
-      InvalidDestinationMac,
-      TransportNotOpen
+      InvalidDestinationMac
     };
     Status status{Status::Success};
     std::optional<Master> master;
@@ -238,7 +238,7 @@ public:
           master::TransactionManager<Transport>>) = default;
 
   [[nodiscard]] static CreateResult create(Transport transport,
-                                           const MasterConfig &cfg);
+                                           const MasterConfig &cfg) noexcept;
 
   // for now only single datagram variant
   [[nodiscard]] TransferResult transfer(protocol::CommandType cmd,
@@ -316,8 +316,8 @@ CyclicResult Master<Transport>::cyclicExchange(uint16_t outputs,
                                                uint16_t expected_wkc,
                                                Deadline deadline) noexcept {
   std::array<std::byte, 4> payload{};
-  payload[0] = static_cast<std::byte>(outputs & low_byte_mask);
-  payload[1] = static_cast<std::byte>(outputs >> byte_shift);
+  payload[0] = static_cast<std::byte>(outputs & byte_mask);
+  payload[1] = static_cast<std::byte>((outputs >> byte_shift) & byte_mask);
   master::DatagramRequest req{.command = protocol::CommandType::LRW,
                               .buffer = std::span<std::byte>{payload},
                               .address = logical_address,
@@ -351,6 +351,34 @@ CyclicResult Master<Transport>::cyclicExchange(uint16_t outputs,
           .inputs = inputs,
           .system_errno = 0,
           .roundtrip = poll.roundtrip_time};
+}
+
+template <network::PacketTransport Transport>
+Master<Transport>::Master(Transport transport, const MasterConfig &cfg) noexcept
+    : txn_{std::move(transport), cfg.source, cfg.destination}, config_{cfg} {}
+
+template <network::PacketTransport Transport>
+Master<Transport>::CreateResult
+Master<Transport>::create(Transport transport,
+                          const MasterConfig &cfg) noexcept {
+  const auto src_first = std::to_integer<uint8_t>(cfg.source.bytes[0]);
+  // source must be unicast
+  if ((src_first & 0x01) != 0) {
+    return {CreateResult::Status::InvalidSourceMac, std::nullopt};
+  }
+  const auto dst_first = std::to_integer<uint8_t>(cfg.destination.bytes[0]);
+  const bool dst_is_multicast = (dst_first & 0x01) != 0;
+  bool dst_is_broadcast = true;
+  for (auto byte : cfg.destination.bytes) {
+    if (byte != std::byte{byte_mask}) {
+      dst_is_broadcast = false;
+      break;
+    }
+  }
+  if (dst_is_multicast && !dst_is_broadcast) {
+    return {CreateResult::Status::InvalidDestinationMac, std::nullopt};
+  }
+  return {CreateResult::Status::Success, Master{std::move(transport), cfg}};
 }
 
 } // namespace ecml
