@@ -33,6 +33,7 @@ add_executable(ecml_pre_hardware_tests
     test_wire_compatibility.cpp
     test_servo_acceptance.cpp
     servo_acceptance_device.cpp
+    test_master.cpp
 )
 target_include_directories(ecml_pre_hardware_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 

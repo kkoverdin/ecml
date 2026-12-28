@@ -20,6 +20,7 @@ constexpr uint32_t sdo_access_denied = 0x06010000;
 constexpr uint32_t sdo_subindex_not_found = 0x06090011;
 constexpr uint32_t sdo_invalid_size = 0x06070010;
 constexpr uint32_t sdo_read_only = 0x06010002;
+constexpr size_t address_space_size = 0x10000;
 
 struct MasterConfig {
   protocol::MacAddress source;
@@ -344,8 +345,9 @@ CyclicResult Master<Transport>::cyclicExchange(uint16_t outputs,
             .system_errno = poll.system_errno,
             .roundtrip = poll.roundtrip_time};
   }
-  const uint16_t inputs = static_cast<uint16_t>(payload[2]) |
-                          (static_cast<uint16_t>(payload[3]) << byte_shift);
+  const auto inputs =
+      static_cast<uint16_t>(static_cast<uint16_t>(payload[2]) |
+                            (static_cast<uint16_t>(payload[3]) << byte_shift));
   return {.status = CyclicResult::Status::Success,
           .actual_wkc = poll.actual_wkc,
           .inputs = inputs,
@@ -379,6 +381,42 @@ Master<Transport>::create(Transport transport,
     return {CreateResult::Status::InvalidDestinationMac, std::nullopt};
   }
   return {CreateResult::Status::Success, Master{std::move(transport), cfg}};
+}
+
+template <network::PacketTransport Transport>
+TransferResult Master<Transport>::readRegister(uint16_t offset,
+                                               std::span<std::byte> data,
+                                               Deadline deadline) noexcept {
+  if (data.empty()) {
+    return {.status = TransferResult::Status::BadInput};
+  }
+  if (static_cast<size_t>(offset) + data.size() > address_space_size) {
+    return {.status = TransferResult::Status::BadInput};
+  }
+  return transfer(protocol::CommandType::APRD,
+                  static_cast<uint32_t>(offset) << 2 * byte_shift, data,
+                  deadline);
+}
+
+template <network::PacketTransport Transport>
+TransferResult Master<Transport>::writeRegister(uint16_t offset,
+                                                std::span<const std::byte> data,
+                                                Deadline deadline) noexcept {
+  if (data.empty()) {
+    return {.status = TransferResult::Status::BadInput};
+  }
+  if (static_cast<size_t>(offset) + data.size() > address_space_size) {
+    return {.status = TransferResult::Status::BadInput};
+  }
+  std::array<std::byte, 64> local{};
+  if (data.size() > local.size()) {
+    return {.status = TransferResult::Status::BadInput};
+  }
+  std::ranges::copy(data, local.begin());
+  return transfer(protocol::CommandType::APWR,
+                  static_cast<uint32_t>(offset) << 2 * byte_shift,
+                  std::span<std::byte>{local.data(), data.size()}, deadline);
+  ;
 }
 
 } // namespace ecml

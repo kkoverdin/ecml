@@ -36,7 +36,7 @@ private:
   [[nodiscard]] std::optional<std::uint32_t>
   pdoAddress(std::uint16_t sm, std::uint16_t physical, std::uint8_t type) const;
   [[nodiscard]] std::uint16_t transferPdos(std::uint32_t address,
-                                          std::span<std::uint8_t> data);
+                                           std::span<std::uint8_t> data);
   [[nodiscard]] std::uint16_t handleDatagram(std::uint8_t command,
                                              std::uint16_t adp,
                                              std::uint16_t ado,
