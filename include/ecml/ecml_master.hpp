@@ -20,6 +20,7 @@ constexpr uint32_t sdo_access_denied = 0x06010000;
 constexpr uint32_t sdo_subindex_not_found = 0x06090011;
 constexpr uint32_t sdo_invalid_size = 0x06070010;
 constexpr uint32_t sdo_read_only = 0x06010002;
+constexpr uint16_t fmmu_base = 0x0600;
 constexpr size_t address_space_size = 0x10000;
 
 struct MasterConfig {
@@ -253,10 +254,11 @@ public:
                                              std::span<const std::byte> data,
                                              Deadline deadline) noexcept;
   [[nodiscard]] TransferResult configureSm(uint16_t sm_offset, uint16_t phys,
-                                           uint16_t len,
+                                           uint16_t len, uint8_t control,
                                            Deadline deadline) noexcept;
   [[nodiscard]] TransferResult configureFmmu(uint8_t idx, uint32_t logical,
-                                             uint16_t phys, uint8_t type,
+                                             uint16_t phys, uint16_t length,
+                                             uint8_t type,
                                              Deadline deadline) noexcept;
 
   [[nodiscard]] TransferResult configureSync0(uint32_t cycle_ns,
@@ -417,6 +419,49 @@ TransferResult Master<Transport>::writeRegister(uint16_t offset,
                   static_cast<uint32_t>(offset) << 2 * byte_shift,
                   std::span<std::byte>{local.data(), data.size()}, deadline);
   ;
+}
+
+template <network::PacketTransport Transport>
+TransferResult Master<Transport>::configureSm(uint16_t sm_offset, uint16_t phys,
+                                              uint16_t len, uint8_t control,
+                                              Deadline deadline) noexcept {
+  std::array<std::byte, 8> sm{};
+  sm[0] = std::byte{static_cast<uint8_t>(phys & byte_mask)};
+  sm[1] = std::byte{static_cast<uint8_t>((phys >> byte_shift) & byte_mask)};
+  sm[2] = std::byte{static_cast<uint8_t>(len & byte_mask)};
+  sm[3] = std::byte{static_cast<uint8_t>((len >> byte_shift) & byte_mask)};
+  sm[4] = std::byte{control};
+  sm[6] = std::byte{0x01}; // enable
+  return writeRegister(sm_offset, sm, deadline);
+}
+
+template <network::PacketTransport Transport>
+TransferResult Master<Transport>::configureFmmu(uint8_t idx, uint32_t logical,
+                                                uint16_t phys, uint16_t length,
+                                                uint8_t type,
+                                                Deadline deadline) noexcept {
+  if (length == 0) {
+    return {.status = TransferResult::Status::BadInput};
+  }
+  std::array<std::byte, 16> fmmu{};
+  fmmu[0] = std::byte{static_cast<uint8_t>(logical & byte_mask)};
+  fmmu[1] =
+      std::byte{static_cast<uint8_t>((logical >> byte_shift) & byte_mask)};
+  fmmu[2] = std::byte{
+      static_cast<uint8_t>((logical >> (2 * byte_shift)) & byte_mask)};
+  fmmu[3] = std::byte{
+      static_cast<uint8_t>((logical >> (3 * byte_shift)) & byte_mask)};
+  fmmu[4] = std::byte{static_cast<uint8_t>(length & byte_mask)};
+  fmmu[5] = std::byte{static_cast<uint8_t>((length >> byte_shift) & byte_mask)};
+  fmmu[6] = std::byte{0x00}; // logical start
+  fmmu[7] = std::byte{0x07}; // logical end
+  fmmu[8] = std::byte{static_cast<uint8_t>(phys & byte_mask)};
+  fmmu[9] = std::byte{static_cast<uint8_t>((phys >> byte_shift) & byte_mask)};
+  fmmu[10] = std::byte{0x00}; // physical start
+  fmmu[11] = std::byte{type};
+  fmmu[12] = std::byte{0x01};
+  return writeRegister(static_cast<uint16_t>(fmmu_base + idx * 16), fmmu,
+                       deadline);
 }
 
 } // namespace ecml

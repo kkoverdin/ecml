@@ -65,37 +65,6 @@ ecml::protocol::MacAddress multicast_mac() {
 
 Deadline dl() { return Clock::now() + std::chrono::milliseconds{100}; }
 
-std::array<std::byte, 8> make_sm_bytes(uint16_t phys, uint16_t len,
-                                       uint8_t control) {
-  std::array<std::byte, 8> sm{};
-  sm[0] = std::byte{static_cast<uint8_t>(phys & 0xFF)};
-  sm[1] = std::byte{static_cast<uint8_t>(phys >> 8)};
-  sm[2] = std::byte{static_cast<uint8_t>(len & 0xFF)};
-  sm[3] = std::byte{static_cast<uint8_t>(len >> 8)};
-  sm[4] = std::byte{control};
-  sm[6] = std::byte{0x01}; // enable
-  return sm;
-}
-
-std::array<std::byte, 16> make_fmmu_bytes(uint32_t logical, uint16_t phys,
-                                          uint16_t len, uint8_t type) {
-  std::array<std::byte, 16> f{};
-  f[0] = std::byte{static_cast<uint8_t>(logical & 0xFF)};
-  f[1] = std::byte{static_cast<uint8_t>((logical >> 8) & 0xFF)};
-  f[2] = std::byte{static_cast<uint8_t>((logical >> 16) & 0xFF)};
-  f[3] = std::byte{static_cast<uint8_t>((logical >> 24) & 0xFF)};
-  f[4] = std::byte{static_cast<uint8_t>(len & 0xFF)};
-  f[5] = std::byte{static_cast<uint8_t>(len >> 8)};
-  f[6] = std::byte{0x00};
-  f[7] = std::byte{0x07};
-  f[8] = std::byte{static_cast<uint8_t>(phys & 0xFF)};
-  f[9] = std::byte{static_cast<uint8_t>(phys >> 8)};
-  f[10] = std::byte{0x00};
-  f[11] = std::byte{type};
-  f[12] = std::byte{0x01};
-  return f;
-}
-
 TEST(MasterCreate, BroadcastAsSourceRejected) {
   VirtualServo servo;
   auto r =
@@ -175,10 +144,10 @@ TEST_F(MasterTest, WriteRegisterStoresBytes) {
 
   std::array<std::byte, 4> back{};
   ASSERT_TRUE(master_->readRegister(0x0900, back, dl()).ok());
-  EXPECT_EQ(as_u8(back[0]), 0xDEu);
-  EXPECT_EQ(as_u8(back[1]), 0xADu);
-  EXPECT_EQ(as_u8(back[2]), 0xBEu);
-  EXPECT_EQ(as_u8(back[3]), 0xEFu);
+  EXPECT_EQ(as_u8(back[0]), 0xDEU);
+  EXPECT_EQ(as_u8(back[1]), 0xADU);
+  EXPECT_EQ(as_u8(back[2]), 0xBEU);
+  EXPECT_EQ(as_u8(back[3]), 0xEFU);
 }
 
 TEST_F(MasterTest, EmptyDataRejected) {
@@ -209,21 +178,13 @@ protected:
     std::array<std::byte, 2> pre{std::byte{pre_op}, std::byte{0x00}};
     ASSERT_TRUE(m.writeRegister(al_control, pre, dl()).ok());
     ASSERT_EQ(servo_.state() & 0x0F, pre_op);
-
-    auto sm2 = make_sm_bytes(pdo_out, 2, 0x24);
-    auto sm3 = make_sm_bytes(pdo_in, 2, 0x20);
-    ASSERT_TRUE(m.writeRegister(sm_out, sm2, dl()).ok());
-    ASSERT_TRUE(m.writeRegister(sm_in, sm3, dl()).ok());
-
-    auto f0 = make_fmmu_bytes(fmmu_out_logical, pdo_out, 2, 2);
-    auto f1 = make_fmmu_bytes(fmmu_in_logical, pdo_in, 2, 1);
-    ASSERT_TRUE(m.writeRegister(fmmu_base, f0, dl()).ok());
-    ASSERT_TRUE(m.writeRegister(fmmu_base + 16, f1, dl()).ok());
-
+    ASSERT_TRUE(m.configureSm(sm_out, pdo_out, 2, 0x24, dl()).ok());
+    ASSERT_TRUE(m.configureSm(sm_in, pdo_in, 2, 0x20, dl()).ok());
+    ASSERT_TRUE(m.configureFmmu(0, fmmu_out_logical, pdo_out, 2, 2, dl()).ok());
+    ASSERT_TRUE(m.configureFmmu(1, fmmu_in_logical, pdo_in, 2, 1, dl()).ok());
     std::array<std::byte, 2> safe{std::byte{safe_op}, std::byte{0x00}};
     ASSERT_TRUE(m.writeRegister(al_control, safe, dl()).ok());
     ASSERT_EQ(servo_.state() & 0x0F, safe_op);
-
     std::array<std::byte, 2> op_state{std::byte{op}, std::byte{0x00}};
     ASSERT_TRUE(m.writeRegister(al_control, op_state, dl()).ok());
     ASSERT_EQ(servo_.state() & 0x0F, op);
@@ -285,6 +246,65 @@ TEST_F(MasterOpTest, MultipleConsecutiveCycles) {
     EXPECT_EQ(r.inputs, 0x1000 + i);
     EXPECT_EQ(servo_.last_output, outputs);
   }
+}
+
+TEST_F(MasterTest, ConfigureSmStoresAllFields) {
+  auto r = master_->configureSm(sm_mbx_out, mbx_out, 128, 0x26, dl());
+  ASSERT_TRUE(r.ok());
+  std::array<std::byte, 8> buf{};
+  ASSERT_TRUE(master_->readRegister(sm_mbx_out, buf, dl()).ok());
+  EXPECT_EQ(as_u8(buf[0]), 0x00U);
+  EXPECT_EQ(as_u8(buf[1]), 0x12U);
+  EXPECT_EQ(as_u8(buf[2]), 0x80U);
+  EXPECT_EQ(as_u8(buf[3]), 0x00U);
+  EXPECT_EQ(as_u8(buf[4]), 0x26U);
+  EXPECT_EQ(as_u8(buf[5]), 0x00U);
+  EXPECT_EQ(as_u8(buf[6]), 0x01U);
+}
+
+TEST_F(MasterTest, ConfigureSmWithDefferentControls) {
+  ASSERT_TRUE(master_->configureSm(sm_mbx_out, mbx_out, 128, 0x26, dl()).ok());
+  ASSERT_TRUE(master_->configureSm(sm_mbx_in, mbx_in, 128, 0x22, dl()).ok());
+  std::array<std::byte, 8> b0{};
+  std::array<std::byte, 8> b1{};
+  ASSERT_TRUE(master_->readRegister(sm_mbx_out, b0, dl()).ok());
+  ASSERT_TRUE(master_->readRegister(sm_mbx_in, b1, dl()).ok());
+  EXPECT_EQ(as_u8(b0[4]), 0x26U);
+  EXPECT_EQ(as_u8(b1[4]), 0x22U);
+}
+
+TEST_F(MasterTest, ConfigureFmmuStoresAllFields) {
+  auto r = master_->configureFmmu(0, fmmu_out_logical, pdo_out, 2, 2, dl());
+  ASSERT_TRUE(r.ok());
+  std::array<std::byte, 16> buf{};
+  ASSERT_TRUE(master_->readRegister(fmmu_base, buf, dl()).ok());
+  EXPECT_EQ(as_u8(buf[0]), 0x00U);
+  EXPECT_EQ(as_u8(buf[1]), 0x00U);
+  EXPECT_EQ(as_u8(buf[2]), 0x00U);
+  EXPECT_EQ(as_u8(buf[3]), 0x18U);
+  EXPECT_EQ(as_u8(buf[4]), 0x02U);
+  EXPECT_EQ(as_u8(buf[5]), 0x00U);
+  EXPECT_EQ(as_u8(buf[6]), 0x00U);
+  EXPECT_EQ(as_u8(buf[7]), 0x07U);
+  EXPECT_EQ(as_u8(buf[8]), 0x00U);
+  EXPECT_EQ(as_u8(buf[9]), 0x10U);
+  EXPECT_EQ(as_u8(buf[10]), 0x00U);
+  EXPECT_EQ(as_u8(buf[11]), 0x02U);
+  EXPECT_EQ(as_u8(buf[12]), 0x01U);
+}
+
+TEST_F(MasterTest, ConfigureFmmuStoresCustomLength) {
+  ASSERT_TRUE(master_->configureFmmu(0, 0x10000000, 0x1000, 4, 2, dl()).ok());
+  std::array<std::byte, 16> buf{};
+  ASSERT_TRUE(master_->readRegister(fmmu_base, buf, dl()).ok());
+  EXPECT_EQ(as_u8(buf[4]), 0x04U);
+  EXPECT_EQ(as_u8(buf[5]), 0x00U);
+}
+
+TEST_F(MasterTest, ConfigureFmmuRejectsZeroLength) {
+  auto r = master_->configureFmmu(0, fmmu_out_logical, pdo_out, 0, 2, dl());
+  EXPECT_FALSE(r.ok());
+  EXPECT_EQ(r.status, TransferResult::Status::BadInput);
 }
 
 } // namespace
