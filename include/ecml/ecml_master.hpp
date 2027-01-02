@@ -22,6 +22,11 @@ constexpr uint32_t sdo_invalid_size = 0x06070010;
 constexpr uint32_t sdo_read_only = 0x06010002;
 constexpr uint16_t fmmu_base = 0x0600;
 constexpr size_t address_space_size = 0x10000;
+constexpr uint16_t al_status_code_reg = 0x0134;
+constexpr uint16_t al_status_reg = 0x0130;
+constexpr uint16_t al_control_reg = 0x0120;
+constexpr uint16_t sync_activation = 0x0981;
+constexpr uint16_t sync_cycle = 0x09A0;
 
 struct MasterConfig {
   protocol::MacAddress source;
@@ -460,8 +465,93 @@ TransferResult Master<Transport>::configureFmmu(uint8_t idx, uint32_t logical,
   fmmu[10] = std::byte{0x00}; // physical start
   fmmu[11] = std::byte{type};
   fmmu[12] = std::byte{0x01};
-  return writeRegister(static_cast<uint16_t>(fmmu_base + idx * 16), fmmu,
+  return writeRegister(static_cast<uint16_t>(fmmu_base + (idx * 16)), fmmu,
                        deadline);
+}
+
+template <network::PacketTransport Transport>
+AlStateResult Master<Transport>::readAlStatus(Deadline deadline) noexcept {
+  std::array<std::byte, 2> status_buf{};
+  auto status = readRegister(al_status_reg, status_buf, deadline);
+  if (!status.ok()) {
+    return {.status = AlStateResult::Status::ReadError,
+            .system_errno = status.system_errno,
+            .roundtrip = status.roundtrip};
+  }
+  std::array<std::byte, 2> code_buf{};
+  auto code = readRegister(al_status_code_reg, code_buf, deadline);
+  if (!code.ok()) {
+    return {.status = AlStateResult::Status::ReadError,
+            .system_errno = code.system_errno,
+            .roundtrip = status.roundtrip + code.roundtrip};
+  }
+  const auto full = static_cast<uint16_t>(
+      std::to_integer<uint8_t>(status_buf[0]) |
+      (static_cast<uint16_t>(std::to_integer<uint8_t>(status_buf[1]))
+       << byte_shift));
+  const auto code_val = static_cast<uint16_t>(
+      std::to_integer<uint8_t>(code_buf[0]) |
+      (static_cast<uint16_t>(std::to_integer<uint8_t>(code_buf[1]))
+       << byte_shift));
+  return {.status = AlStateResult::Status::Success,
+          .actual_state = static_cast<uint16_t>(full & al_state_mask),
+          .al_status_full = full,
+          .al_status_code = code_val,
+          .roundtrip = status.roundtrip + code.roundtrip};
+}
+
+template <network::PacketTransport Transport>
+AlStateResult Master<Transport>::requestState(uint16_t target,
+                                              Deadline deadline) noexcept {
+  const auto low = static_cast<uint16_t>(target & al_state_mask);
+  if (low != init_mask && low != pre_op_mask && low != safe_op_mask &&
+      low != op_mask) {
+    return {.status = AlStateResult::Status::InvalidRequestedState};
+  }
+  std::array<std::byte, 2> ctrl_buf{};
+  ctrl_buf[0] = std::byte{static_cast<uint8_t>(target & byte_mask)};
+  ctrl_buf[1] =
+      std::byte{static_cast<uint8_t>((target >> byte_shift) & byte_mask)};
+  auto write = writeRegister(al_control_reg, ctrl_buf, deadline);
+  if (!write.ok()) {
+    return {.status = AlStateResult::Status::WriteError,
+            .system_errno = write.system_errno,
+            .roundtrip = write.roundtrip};
+  }
+  auto status = readAlStatus(deadline);
+  if (!status.ok()) {
+    return status; // ReadError
+  }
+  status.roundtrip += write.roundtrip;
+  if (status.errorBit()) {
+    status.status = AlStateResult::Status::TransitionRejected;
+    return status;
+  }
+  if ((status.actual_state & al_state_mask) != low) {
+    status.status = AlStateResult::Status::Timeout;
+    return status;
+  }
+  status.status = AlStateResult::Status::Success;
+  return status;
+}
+
+template <network::PacketTransport Transport>
+TransferResult Master<Transport>::configureSync0(uint32_t cycle_ns,
+                                                 Deadline deadline) noexcept {
+  std::array<std::byte, 4> cycle_buf{};
+  cycle_buf[0] = std::byte{static_cast<uint8_t>(cycle_ns & byte_mask)};
+  cycle_buf[1] =
+      std::byte{static_cast<uint8_t>((cycle_ns >> byte_shift) & byte_mask)};
+  cycle_buf[2] = std::byte{
+      static_cast<uint8_t>((cycle_ns >> (2 * byte_shift)) & byte_mask)};
+  cycle_buf[3] = std::byte{
+      static_cast<uint8_t>((cycle_ns >> (3 * byte_shift)) & byte_mask)};
+  auto write = writeRegister(sync_cycle, cycle_buf, deadline);
+  if (!write.ok()) {
+    return write;
+  }
+  std::array<std::byte, 1> act{std::byte{0x03}};
+  return writeRegister(sync_activation, act, deadline);
 }
 
 } // namespace ecml

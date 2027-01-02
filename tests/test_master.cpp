@@ -175,18 +175,13 @@ protected:
     MasterTest::SetUp();
     auto &m = *master_;
 
-    std::array<std::byte, 2> pre{std::byte{pre_op}, std::byte{0x00}};
-    ASSERT_TRUE(m.writeRegister(al_control, pre, dl()).ok());
-    ASSERT_EQ(servo_.state() & 0x0F, pre_op);
+    ASSERT_TRUE(m.requestState(pre_op, dl()).ok());
     ASSERT_TRUE(m.configureSm(sm_out, pdo_out, 2, 0x24, dl()).ok());
     ASSERT_TRUE(m.configureSm(sm_in, pdo_in, 2, 0x20, dl()).ok());
     ASSERT_TRUE(m.configureFmmu(0, fmmu_out_logical, pdo_out, 2, 2, dl()).ok());
     ASSERT_TRUE(m.configureFmmu(1, fmmu_in_logical, pdo_in, 2, 1, dl()).ok());
-    std::array<std::byte, 2> safe{std::byte{safe_op}, std::byte{0x00}};
-    ASSERT_TRUE(m.writeRegister(al_control, safe, dl()).ok());
-    ASSERT_EQ(servo_.state() & 0x0F, safe_op);
-    std::array<std::byte, 2> op_state{std::byte{op}, std::byte{0x00}};
-    ASSERT_TRUE(m.writeRegister(al_control, op_state, dl()).ok());
+    ASSERT_TRUE(m.requestState(safe_op, dl()).ok());
+    ASSERT_TRUE(m.requestState(op, dl()).ok());
     ASSERT_EQ(servo_.state() & 0x0F, op);
   }
 };
@@ -305,6 +300,63 @@ TEST_F(MasterTest, ConfigureFmmuRejectsZeroLength) {
   auto r = master_->configureFmmu(0, fmmu_out_logical, pdo_out, 0, 2, dl());
   EXPECT_FALSE(r.ok());
   EXPECT_EQ(r.status, TransferResult::Status::BadInput);
+}
+
+TEST_F(MasterTest, RequestStatePreOpSucceeds) {
+  auto request = master_->requestState(pre_op, dl());
+  ASSERT_TRUE(request.ok()) << "status=" << static_cast<int>(request.status);
+  EXPECT_EQ(request.actual_state, pre_op);
+  EXPECT_TRUE(request.isPreOp());
+  EXPECT_FALSE(request.errorBit());
+  EXPECT_EQ(servo_.state() & 0x0F, pre_op);
+}
+
+TEST_F(MasterTest, RequestStateRejectsInvalidTarget) {
+  auto request = master_->requestState(0x03, dl());
+  EXPECT_FALSE(request.ok());
+  EXPECT_EQ(request.status, ecml::AlStateResult::Status::InvalidRequestedState);
+  EXPECT_EQ(servo_.state() & 0x0F, 0x01);
+}
+
+TEST_F(MasterTest, RequestStateToOpRejectedWithoutPdo) {
+  ASSERT_TRUE(master_->requestState(pre_op, dl()).ok());
+  auto request = master_->requestState(op, dl());
+  EXPECT_FALSE(request.ok());
+  EXPECT_EQ(request.status, ecml::AlStateResult::Status::TransitionRejected);
+  EXPECT_TRUE(request.errorBit());
+  EXPECT_NE(request.al_status_code, 0U);
+  EXPECT_EQ(servo_.state() & 0x0F, pre_op);
+}
+
+TEST_F(MasterTest, RequestStateOpRejectedByDrive) {
+  auto &master = *master_;
+  ASSERT_TRUE(master.requestState(pre_op, dl()).ok());
+  ASSERT_TRUE(master.configureSm(sm_out, pdo_out, 2, 0x24, dl()).ok());
+  ASSERT_TRUE(master.configureSm(sm_in, pdo_in, 2, 0x20, dl()).ok());
+  ASSERT_TRUE(
+      master.configureFmmu(0, fmmu_out_logical, pdo_out, 2, 2, dl()).ok());
+  ASSERT_TRUE(
+      master.configureFmmu(1, fmmu_in_logical, pdo_in, 2, 1, dl()).ok());
+  ASSERT_TRUE(master.requestState(safe_op, dl()).ok());
+  servo_.reject_op = true;
+  auto request = master.requestState(op, dl());
+  EXPECT_FALSE(request.ok());
+  EXPECT_EQ(request.status, ecml::AlStateResult::Status::TransitionRejected);
+}
+
+TEST_F(MasterTest, ReadAlStatusReportsCurrentState) {
+  ASSERT_TRUE(master_->requestState(pre_op, dl()).ok());
+  auto request = master_->readAlStatus(dl());
+  ASSERT_TRUE(request.ok());
+  EXPECT_TRUE(request.isPreOp());
+  EXPECT_FALSE(request.errorBit());
+}
+
+TEST_F(MasterTest, ConfigureSyncStoresCycleAndActivates) {
+  auto request = master_->configureSync0(1'000'000, dl());
+  ASSERT_TRUE(request.ok());
+  EXPECT_EQ(servo_.sync0Cycle(), 1'000'000U);
+  EXPECT_TRUE(servo_.sync0Active());
 }
 
 } // namespace
